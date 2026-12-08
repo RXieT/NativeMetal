@@ -1921,7 +1921,26 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     });
     return sIsWs;
 }
+static inline BOOL nm_v2_is_low_ram_host(void) {
+    static BOOL sLowRam = NO;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        uint64_t memBytes = 0ULL;
+        size_t len = sizeof(memBytes);
+        if (sysctlbyname("hw.memsize", &memBytes, &len, nullptr, 0) == 0 &&
+            memBytes > 0ULL && memBytes <= (9ULL * 1024ULL * 1024ULL * 1024ULL)) {
+            sLowRam = YES;
+        }
+    });
+    return sLowRam;
+}
+static inline NSUInteger nm_v2_small_buf_max_idle_slabs(void) {
+    return nm_v2_is_low_ram_host() ? 16u : kNMV2SmallBufMaxIdleSlabs;
+}
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+    if (nm_v2_is_low_ram_host()) {
+        return nm_v2_is_window_server_proc() ? (48ULL * 1024ULL * 1024ULL) : (24ULL * 1024ULL * 1024ULL);
+    }
     return 64ULL * 1024ULL * 1024ULL;
 }
 // Dedicated bounded owned TEXTURE_2D BO reuse pool (R11: 32 MiB single-RT / 64 MiB total / 64 count
@@ -1929,6 +1948,9 @@ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
 // BoAlloc/BoMap/BoUnmap churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+    if (nm_v2_is_low_ram_host()) {
+        return nm_v2_is_window_server_proc() ? (48ULL * 1024ULL * 1024ULL) : (24ULL * 1024ULL * 1024ULL);
+    }
     return 64ULL * 1024ULL * 1024ULL;
 }
 static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
@@ -2537,6 +2559,9 @@ static constexpr NSUInteger kNMV2MaxVertexStride = 4095u;
 static constexpr uint64_t kNMV2DescArenaChunkBytesWs = 1024ULL * 1024ULL;
 static constexpr uint64_t kNMV2DescArenaChunkBytesClient = 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_transient_pool_max_bytes(void) {
+    if (nm_v2_is_low_ram_host()) {
+        return 16ULL * 1024ULL * 1024ULL;
+    }
     return nm_v2_is_window_server_proc() ? kNMV2TransientPoolMaxTotalBytesWs : kNMV2TransientPoolMaxTotalBytesClient;
 }
 static inline uint64_t nm_v2_data_arena_chunk_bytes(void) {
@@ -2556,9 +2581,17 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     return !(env && env[0] == '0');
 }
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
+    if (nm_v2_is_low_ram_host()) {
+        return nm_v2_is_window_server_proc() ? (128ULL * 1024ULL * 1024ULL) : (12ULL * 1024ULL * 1024ULL);
+    }
     return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
+    if (nm_v2_is_low_ram_host()) {
+        return nm_v2_is_window_server_proc()
+            ? (1200ULL * 1000ULL * 1000ULL)
+            : (500ULL * 1000ULL * 1000ULL);
+    }
     return nm_v2_is_window_server_proc()
         ? (1500ULL * 1000ULL * 1000ULL)
         : (750ULL * 1000ULL * 1000ULL);
@@ -4025,7 +4058,7 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
     if (slab->_liveCount == 0u) {
         [_activeSmallBufSlabs removeObjectIdenticalTo:slab];
         if (!_smallBufClosing && slab->_epoch == _smallBufEpoch &&
-            _idleSmallBufSlabs.count < kNMV2SmallBufMaxIdleSlabs) {
+            _idleSmallBufSlabs.count < nm_v2_small_buf_max_idle_slabs()) {
             slab->_freeRanges.clear();
             slab->_freeRanges.emplace_back(0ULL, kNMV2SmallBufSlabBytes);
             slab->_highWater = kNMV2SmallBufSlabBytes; // Mark fully touched so reused slices always zero-init
@@ -14522,7 +14555,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     NMV2_LOCK(self) {
         snapGen = _purgeGen.load(std::memory_order_acquire);
         if (outGen) *outGen = snapGen;
-        const BOOL emptyHeap = (_usedBytes == 0ULL && _res.token_id != 0 &&
+        const BOOL emptyHeap = nm_v2_volatile_backing_purge_enabled() && (_usedBytes == 0ULL && _res.token_id != 0 &&
                                 _freeRanges.size() == 1u &&
                                 _freeRanges[0].first == 0ULL &&
                                 _freeRanges[0].second == _res.size_bytes);
@@ -14554,7 +14587,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     NmV2ResourceInfo toDestroy{};
     NMV2_LOCK(self) {
         const uint64_t curGen = _purgeGen.load(std::memory_order_acquire);
-        const BOOL emptyHeap = (_usedBytes == 0ULL && _res.token_id != 0 &&
+        const BOOL emptyHeap = nm_v2_volatile_backing_purge_enabled() && (_usedBytes == 0ULL && _res.token_id != 0 &&
                                 _freeRanges.size() == 1u &&
                                 _freeRanges[0].first == 0ULL &&
                                 _freeRanges[0].second == _res.size_bytes);
@@ -31626,7 +31659,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         mips == 1 && layers == 1 &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||
-         (!isDepthStencil && sampleCount == 1 && (isPrivOrMem || isSharedRtUbwc)));
+         (!isDepthStencil && sampleCount == 1 &&
+          (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL &&
+          (isPrivOrMem || isSharedRtUbwc)));
     if (ubwcEligible &&
         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                      (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
@@ -32098,13 +32133,20 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         rows > (uint64_t)UINT32_MAX / (uint64_t)bpr) {
         return nil;
     }
-    return [@{
+    NSMutableDictionary *props = [@{
         (id)kIOSurfaceWidth: @(desc.width),
         (id)kIOSurfaceHeight: @(desc.height),
         (id)kIOSurfaceBytesPerElement: @(bpp),
         (id)kIOSurfaceBytesPerRow: @(bpr),
         (id)kIOSurfaceAllocSize: @((uint64_t)bpr * rows),
     } mutableCopy];
+    // Mark large shared render-target IOSurfaces write-combined (matching GL drawables and
+    // iPadOS 27 sheng display surfaces) so GPU writes skip per-frame Submit/Complete dc civac.
+    if ((desc.usage & MTLTextureUsageRenderTarget) != 0 &&
+        (uint64_t)desc.width * (uint64_t)desc.height >= 262144ULL) {
+        props[(id)kIOSurfaceCacheMode] = @(kIOMapWriteCombineCache);
+    }
+    return props;
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
